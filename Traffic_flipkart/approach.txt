@@ -1,0 +1,50 @@
+Traffic Demand Prediction: My Approach and Write-up
+
+1. Understanding the problem
+
+This challenge is about predicting traffic demand so that cities can understand travel patterns better and work towards easing congestion. The framing in the problem is that good demand insights help plan transportation and support smoother, more efficient mobility.
+
+In practical terms, each record in the data describes a location and a point in time, and the target is the demand value for that record. The training file has about 77,000 rows and the test file about 41,000 rows. Besides the demand, every row carries a geohash that encodes the location, a day index, a timestamp, and a few contextual columns: road type, number of lanes, whether large vehicles are allowed, whether there are landmarks nearby, temperature, and weather. The demand is already normalized between 0 and 1. The submission is scored on the R2 of the predicted demand against the actual demand, so the goal is simply to predict demand for the test records as accurately as possible.
+
+2. First look at the data
+
+Before building anything, I spent time figuring out what actually drives demand. The clearest finding was that the location matters most. When I grouped by geohash, the average demand per location explained the large majority of the variance. That told me the real task is pinning down each location's typical demand at each time of day, and that this matters far more than any single contextual column. In fact the road type, weather, and temperature fields looked almost unrelated to demand once the location was known, so I did not expect them to carry the model, and they did not.
+
+I also studied the day and timestamp columns. The training records cover an earlier set of days in full, while the test records ask for demand over a later stretch of time for the same locations, with only the very beginning of that stretch present in the training data. That reframed the task in my head: this is really a forecasting problem, where I use the past behaviour of each location to predict its demand a little further ahead.
+
+3. How I reached my final method
+
+I did not land on the final method straight away. I went through a few clear stages, and each one taught me something.
+
+Stage 1, direct models. I started in the usual way and built gradient boosted models with LightGBM, XGBoost, and CatBoost. I engineered features such as a recent demand lookup for each location and time of day, location and hour aggregates, cyclic encodings of the time, latitude and longitude decoded from the geohash, and label encoded categoricals. These models did reasonably well but kept settling in a similar range. I tried calibration tricks, additive offsets, and multiplicative scaling to adjust the level, and while a few helped slightly, others made things worse.
+
+Stage 2, finding the limit. The frustrating part was that no amount of feature tuning or ensembling pushed the score much higher. So instead of tuning more, I measured the ceiling. The conclusion was that a part of the demand is genuine fluctuation that cannot be recovered when you only rely on a very small slice of recent history. That is a data limitation, not something a fancier model fixes.
+
+Stage 3, leaning on history. The breakthrough was to stop treating this as a one shot regression and treat it as a forecast. Each location follows a fairly stable daily rhythm, so if I average its demand over many earlier days, the random ups and downs cancel out and the stable pattern at each time of day comes through cleanly. This estimate of the underlying pattern transfers much better to the period I need to predict than any single recent day does.
+
+4. The final method
+
+For every location and timestamp I build a small set of historical forecasts and combine them with a simple equal weighted average:
+
+a. recent short window means over a few different look back lengths
+b. an all history mean for each location and time of day
+c. a same weekday mean to capture weekly seasonality
+d. an exponentially weighted mean that gives more importance to recent days
+
+The plain equal weighted average of these was the most reliable choice. It beat every single predictor on its own, and it even beat a fitted stacking model, because a simple average does not chase the quirks of any one validation slice. On top of this I added a gentle, shrunk adjustment that uses the most recent observed demand for each location to nudge the forecast up or down for the period being predicted, with the strength of the nudge tuned on held out data so there was no leakage. That gave a small additional gain.
+
+5. Feature engineering summary
+
+Time features: hour, minute, hour as a fraction of the day, sine and cosine of the time of day so that the end of one day and the start of the next are treated as neighbours, and coarse time of day buckets.
+Location features: geohash decoded into latitude and longitude.
+Historical aggregates: per location and per time of day means over several look back windows, a weekday aware mean, and an exponentially weighted recency mean.
+Calibration: a shrunk per location adjustment from the most recent observed demand, with the weight chosen on held out data.
+Missing values were filled with sensible fallbacks, the location mean and then the global mean, rather than zero, since a zero would read as genuine low demand.
+
+6. Tools used
+
+Python, with pandas and numpy for data handling and feature construction, scikit learn for metrics and validation, and LightGBM, XGBoost, and CatBoost for the earlier gradient boosting experiments. The final forecast is a transparent weighted average, which keeps it easy to reproduce and easy to reason about.
+
+7. What I took away
+
+The biggest lesson was that this problem is really about estimating a stable demand surface across locations and times of day, and that the cleanest way to do that is to use as much history as I can rather than over engineering features on a tiny window. Once I reframed it from a one shot regression into a forecasting task, the accuracy improved and the method also became simpler and easier to explain.
